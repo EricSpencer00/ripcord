@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Normalized biquad coefficients (a0 divided out).
@@ -129,17 +130,25 @@ public struct Biquad: Sendable {
 }
 
 /// A fixed cascade of biquads applied in series.
+///
+/// Buffers run through `vDSP_biquadD`, in double precision for the same reason `Biquad` keeps
+/// double state. The per-sample path is kept for callers that need one sample at a time.
 public struct BiquadCascade: Sendable {
     public private(set) var stages: [Biquad]
+    /// vDSP delay line: two input samples, then two output samples per section. Each section's
+    /// output history is the next section's input history, so M sections need 2M + 2 values.
+    private var delay: [Double]
 
     public init(_ coefficients: [BiquadCoefficients]) {
         stages = coefficients.map(Biquad.init)
+        delay = [Double](repeating: 0, count: 2 * coefficients.count + 2)
     }
 
     public var isEmpty: Bool { stages.isEmpty }
 
     public mutating func reset() {
         for i in stages.indices { stages[i].reset() }
+        delay = [Double](repeating: 0, count: delay.count)
     }
 
     @inline(__always)
@@ -150,17 +159,27 @@ public struct BiquadCascade: Sendable {
     }
 
     public mutating func process(_ samples: inout [Float]) {
-        guard !stages.isEmpty else { return }
-        for i in samples.indices {
-            samples[i] = Float(process(Double(samples[i])))
-        }
+        guard !stages.isEmpty, !samples.isEmpty else { return }
+        let count = vDSP_Length(samples.count)
+        var wide = [Double](repeating: 0, count: samples.count)
+        vDSP_vspdp(samples, 1, &wide, 1, count)
+        process(&wide)
+        vDSP_vdpsp(wide, 1, &samples, 1, count)
     }
 
     public mutating func process(_ samples: inout [Double]) {
-        guard !stages.isEmpty else { return }
-        for i in samples.indices {
-            samples[i] = process(samples[i])
+        guard !stages.isEmpty, !samples.isEmpty else { return }
+        let coefficients = stages.flatMap {
+            [$0.coefficients.b0, $0.coefficients.b1, $0.coefficients.b2,
+             $0.coefficients.a1, $0.coefficients.a2]
         }
+        guard let setup = vDSP_biquad_CreateSetupD(coefficients, vDSP_Length(stages.count)) else {
+            for i in samples.indices { samples[i] = process(samples[i]) }
+            return
+        }
+        defer { vDSP_biquad_DestroySetupD(setup) }
+        let input = samples
+        vDSP_biquadD(setup, &delay, input, 1, &samples, 1, vDSP_Length(samples.count))
     }
 
     public func magnitudeDB(at freq: Double, sampleRate: Double) -> Double {

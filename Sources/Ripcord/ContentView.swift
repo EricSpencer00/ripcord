@@ -3,15 +3,19 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @StateObject private var controller = MasteringController()
+    @ObservedObject var controller: MasteringController
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 0) {
-            Masthead()
+            Rectangle()
+                .fill(Theme.accent(scheme))
+                .frame(height: 3)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Footer(controller: controller)
+            if controller.phase != .idle {
+                Footer(controller: controller)
+            }
         }
         .background(Theme.paper(scheme))
         .foregroundStyle(Theme.ink(scheme))
@@ -54,31 +58,6 @@ struct ContentView: View {
 
 // MARK: - Chrome
 
-private struct Masthead: View {
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .lastTextBaseline) {
-                Text("RIPCORD")
-                    .font(Theme.masthead(34))
-                    .tracking(-0.5)
-                Spacer()
-                SectionLabel("Offline Mastering")
-            }
-            .padding(.horizontal, 26)
-            .padding(.top, 22)
-            .padding(.bottom, 8)
-
-            Rectangle()
-                .fill(Theme.accent(scheme))
-                .frame(height: 3)
-            Rule(opacity: 0.3)
-                .padding(.top, 2)
-        }
-    }
-}
-
 private struct Footer: View {
     @ObservedObject var controller: MasteringController
     @Environment(\.colorScheme) private var scheme
@@ -86,9 +65,18 @@ private struct Footer: View {
     var body: some View {
         VStack(spacing: 0) {
             Rule(opacity: 0.3)
-            HStack(spacing: 18) {
-                IntensityPicker(controller: controller)
-                DeliveryPicker(controller: controller)
+            HStack(spacing: 14) {
+                if let notice = controller.notice {
+                    Button { controller.dismissNotice() } label: {
+                        Text(notice)
+                            .font(Theme.body)
+                            .foregroundStyle(Theme.accent(scheme))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss")
+                }
                 Spacer()
                 if let savedURL = controller.savedURL {
                     Button {
@@ -96,7 +84,7 @@ private struct Footer: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                             Text("Saved to \(savedURL.deletingLastPathComponent().lastPathComponent)")
                                 .font(Theme.label)
                                 .tracking(Theme.labelTracking)
@@ -106,20 +94,16 @@ private struct Footer: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Show the saved file in the Finder")
+                    .help("Show in Finder")
                 }
                 if controller.canSave {
                     Button("Copy report") { controller.copyReport() }
                         .buttonStyle(FlatButton(prominent: false))
                     Button("Save WAV") { controller.save() }
                         .buttonStyle(FlatButton(prominent: true))
-                        .keyboardShortcut("s", modifiers: .command)
-                        .help(controller.isStale
-                              ? "Renders the mixer as it stands now, then asks where to put it."
-                              : "Write the master shown above as a 24-bit WAV")
                 }
                 if case .idle = controller.phase {} else {
-                    Button("New") { controller.reset() }
+                    Button("New") { controller.requestReset() }
                         .buttonStyle(FlatButton(prominent: false))
                 }
             }
@@ -129,7 +113,7 @@ private struct Footer: View {
     }
 }
 
-private struct IntensityPicker: View {
+struct IntensityPicker: View {
     @ObservedObject var controller: MasteringController
     @Environment(\.colorScheme) private var scheme
 
@@ -140,14 +124,9 @@ private struct IntensityPicker: View {
                 Button {
                     controller.select(intensity)
                 } label: {
-                    VStack(spacing: 2) {
-                        Text(intensity.label)
-                            .font(Theme.label)
-                            .tracking(Theme.labelTracking)
-                        Text("\(Int(intensity.targetLUFS)) LUFS")
-                            .font(Theme.data(9))
-                            .opacity(0.6)
-                    }
+                    Text(intensity.label)
+                        .font(Theme.label)
+                        .tracking(Theme.labelTracking)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .foregroundStyle(selected ? Theme.paper(scheme) : Theme.ink(scheme).opacity(0.6))
@@ -158,12 +137,12 @@ private struct IntensityPicker: View {
             }
         }
         .overlay(Rectangle().stroke(Theme.ink(scheme).opacity(0.3), lineWidth: 1))
-        .help("The chain the tool designs on its own. Choosing one hands every mixer control back to the analysis.")
+        .help("Preset. Choosing one hands every control back to the analysis (⌘Z undoes it).")
     }
 }
 
 /// Who the file is going to, which is a different question from how hard it was pushed.
-private struct DeliveryPicker: View {
+struct DeliveryPicker: View {
     @ObservedObject var controller: MasteringController
     @Environment(\.colorScheme) private var scheme
 
@@ -174,14 +153,9 @@ private struct DeliveryPicker: View {
                 Button {
                     controller.select(delivery)
                 } label: {
-                    VStack(spacing: 2) {
-                        Text(delivery.label)
-                            .font(Theme.label)
-                            .tracking(Theme.labelTracking)
-                        Text(delivery == .none ? "NO CHECKS" : "CHECKED")
-                            .font(Theme.data(9))
-                            .opacity(0.6)
-                    }
+                    Text(delivery == .none ? "NO TARGET" : delivery.label.uppercased())
+                        .font(Theme.label)
+                        .tracking(Theme.labelTracking)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .foregroundStyle(selected ? Theme.paper(scheme) : Theme.ink(scheme).opacity(0.6))
@@ -192,7 +166,7 @@ private struct DeliveryPicker: View {
             }
         }
         .overlay(Rectangle().stroke(Theme.ink(scheme).opacity(0.3), lineWidth: 1))
-        .help("Checks the finished master against a published set of technical requirements, including an AAC encode. It does not change how the music is treated beyond the headroom the requirements ask for.")
+        .help("Delivery target: checks the master against Apple Digital Masters, including an AAC round trip.")
     }
 }
 
@@ -229,24 +203,11 @@ private struct DropView: View {
                 .tracking(-1)
                 .foregroundStyle(targeted ? Theme.accent(scheme) : Theme.ink(scheme))
 
-            Rule(weight: 2, opacity: 0.35)
-                .frame(width: 300)
-                .padding(.vertical, 16)
-
-            Text("It is analysed, corrected, levelled and limited\non this machine. Nothing is uploaded.")
-                .font(Theme.body)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .opacity(0.65)
-
             Button("Choose a file", action: onChoose)
                 .buttonStyle(FlatButton(prominent: false))
                 .padding(.top, 22)
 
             Spacer()
-
-            SectionLabel("WAV · MP3 · M4A · AIFF · FLAC · CAF")
-                .padding(.bottom, 22)
         }
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
@@ -263,7 +224,6 @@ private struct WorkingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Spacer()
-            SectionLabel("Now Working")
             Text(name)
                 .font(Theme.headline(26))
                 .lineLimit(2)
@@ -276,7 +236,7 @@ private struct WorkingView: View {
                     .foregroundStyle(Theme.accent(scheme))
                 Text(String(format: "%3.0f%%", progress * 100))
                     .font(Theme.data(11))
-                    .opacity(0.5)
+                    .opacity(0.62)
                     .monospacedDigit()
             }
             .padding(.top, 20)
@@ -308,7 +268,7 @@ private struct FailureView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Spacer()
-            SectionLabel("Could Not Read", color: Theme.accent(scheme))
+            SectionLabel("Could not open", color: Theme.accent(scheme))
             Text(message)
                 .font(Theme.headline(20))
                 .fixedSize(horizontal: false, vertical: true)

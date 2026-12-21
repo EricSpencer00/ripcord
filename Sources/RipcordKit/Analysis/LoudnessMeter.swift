@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// ITU-R BS.1770-4 loudness measurement, plus EBU Tech 3342 loudness range.
@@ -71,8 +72,10 @@ public struct LoudnessMeter: Sendable {
         }
         // Channel weights G_i. Stereo and mono use 1.0; surround weights are not needed here.
         let weights = [Double](repeating: 1.0, count: channels.count)
-        let weighted = channels.map { channel -> [Double] in
-            var buffer = channel.map(Double.init)
+        let weighted = parallelMap(channels.count) { index -> [Double] in
+            let channel = channels[index]
+            var buffer = [Double](repeating: 0, count: channel.count)
+            vDSP.convertElements(of: channel, to: &buffer)
             var filter = kWeightingCascade()
             filter.process(&buffer)
             return buffer
@@ -93,16 +96,27 @@ public struct LoudnessMeter: Sendable {
         let count = channels[0].count
         guard blockLength > 0, count >= blockLength else { return ([], []) }
 
+        // Running sums of squares make every block an O(1) difference rather than a fresh sum
+        // over 400 ms of samples, which matters because the blocks overlap four times over.
+        let prefixes = channels.map { channel -> [Double] in
+            var prefix = [Double](repeating: 0, count: count + 1)
+            var acc = 0.0
+            for i in 0..<count {
+                acc += channel[i] * channel[i]
+                prefix[i + 1] = acc
+            }
+            return prefix
+        }
+
         var energies: [[Double]] = []
         var loudness: [Double] = []
         var start = 0
         while start + blockLength <= count {
             var perChannel = [Double](repeating: 0, count: channels.count)
             var sum = 0.0
-            for (index, channel) in channels.enumerated() {
-                var acc = 0.0
-                for i in start..<(start + blockLength) { acc += channel[i] * channel[i] }
-                let meanSquare = acc / Double(blockLength)
+            for index in channels.indices {
+                let meanSquare = max(prefixes[index][start + blockLength] - prefixes[index][start], 0)
+                    / Double(blockLength)
                 perChannel[index] = meanSquare
                 sum += weights[index] * meanSquare
             }

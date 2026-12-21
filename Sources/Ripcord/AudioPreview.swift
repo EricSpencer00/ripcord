@@ -28,23 +28,28 @@ final class AudioPreview: ObservableObject {
 
     private let engine = AVAudioEngine()
     private let originalPlayer = AVAudioPlayerNode()
-    private let masteredPlayer = AVAudioPlayerNode()
+    /// Two nodes for the master, so a fresh render can start on the idle one in step with the
+    /// music and take over without stopping playback.
+    private let masteredPlayers = [AVAudioPlayerNode(), AVAudioPlayerNode()]
+    private var activeMastered = 0
+    private var masteredPlayer: AVAudioPlayerNode { masteredPlayers[activeMastered] }
     private var originalBuffer: AVAudioPCMBuffer?
     private var masteredBuffer: AVAudioPCMBuffer?
     private var sampleRate: Double = 48000
     private var startOffset: AVAudioFramePosition = 0
     private var ticker: Timer?
-    /// dB to take off the master so the two sides sit at the same loudness.
-    private var matchOffsetDB: Double = 0
+    /// Master loudness minus original loudness, in dB. Level matching turns down whichever side
+    /// is louder, so a master quieter than its source is matched too.
+    private var loudnessGainDB: Double = 0
 
     init() {
-        for node in [originalPlayer, masteredPlayer] { engine.attach(node) }
+        for node in [originalPlayer] + masteredPlayers { engine.attach(node) }
     }
 
     func load(original: [[Float]], mastered: [[Float]], sampleRate: Double, loudnessGainDB: Double) {
         stop()
         self.sampleRate = sampleRate
-        matchOffsetDB = -max(loudnessGainDB, 0)
+        self.loudnessGainDB = loudnessGainDB
 
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate,
                                          channels: AVAudioChannelCount(max(original.count, 1))) else { return }
@@ -53,26 +58,43 @@ final class AudioPreview: ObservableObject {
         duration = Double(original.first?.count ?? 0) / sampleRate
         position = 0
 
-        engine.connect(originalPlayer, to: engine.mainMixerNode, format: format)
-        engine.connect(masteredPlayer, to: engine.mainMixerNode, format: format)
+        activeMastered = 0
+        for node in [originalPlayer] + masteredPlayers {
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+        }
         applyMix()
     }
 
-    /// Swaps in a freshly rendered master without disturbing the original or the transport.
+    /// Swaps in a freshly rendered master without stopping playback.
     ///
-    /// A live mixer is only live if it can be heard, so this deliberately does not stop playback.
-    /// Rebuilding only the master matters too: the original is unchanged by definition, and copying
-    /// a full-length track into a new buffer on every knob move is exactly the kind of work that
-    /// turns a live control into a stuttering one.
+    /// The original keeps playing untouched. The new master is scheduled on the idle node to start
+    /// a few blocks from now at exactly the frame the original will have reached, and the volumes
+    /// change over once it is running, so the switch lands on the same instant in the music.
     func updateMastered(_ channels: [[Float]], loudnessGainDB: Double) {
-        guard let format = originalBuffer?.format else { return }
-        matchOffsetDB = -max(loudnessGainDB, 0)
-        masteredBuffer = Self.makeBuffer(channels, format: format)
-        applyMix()
-        // Both nodes are scheduled together, so the new buffer only becomes audible by restarting
-        // them both from where the playhead is now. Seeking to the current position does that and
-        // keeps the two sides sample-aligned, at the cost of a gap too short to hear as a break.
-        if isPlaying { seek(to: position) }
+        guard let format = originalBuffer?.format,
+              let buffer = Self.makeBuffer(channels, format: format) else { return }
+        self.loudnessGainDB = loudnessGainDB
+        masteredBuffer = buffer
+        guard isPlaying,
+              let nodeTime = originalPlayer.lastRenderTime, nodeTime.isSampleTimeValid,
+              let playerTime = originalPlayer.playerTime(forNodeTime: nodeTime) else {
+            applyMix()
+            return
+        }
+        let lead = AVAudioFramePosition(sampleRate * 0.08)
+        let frame = startOffset + playerTime.sampleTime + lead
+        let incoming = 1 - activeMastered
+        schedule(buffer, on: masteredPlayers[incoming], from: frame)
+        masteredPlayers[incoming].volume = 0
+        masteredPlayers[incoming].play(at: AVAudioTime(sampleTime: nodeTime.sampleTime + lead,
+                                                       atRate: nodeTime.sampleRate))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.isPlaying else { return }
+            let outgoing = self.activeMastered
+            self.activeMastered = incoming
+            self.applyMix()
+            self.masteredPlayers[outgoing].stop()
+        }
     }
 
     /// Drops both buffers, for when there is no longer a track to compare.
@@ -116,11 +138,14 @@ final class AudioPreview: ObservableObject {
 
         let frame = AVAudioFramePosition(position * sampleRate)
         startOffset = frame
+        masteredPlayers[1 - activeMastered].stop()
         schedule(originalBuffer, on: originalPlayer, from: frame)
         schedule(masteredBuffer, on: masteredPlayer, from: frame)
 
-        originalPlayer.play()
-        masteredPlayer.play()
+        // Both start on the same render cycle, so A and B stay sample-aligned.
+        let start = AVAudioTime(hostTime: mach_absolute_time())
+        originalPlayer.play(at: start)
+        masteredPlayer.play(at: start)
         isPlaying = true
         startTicking()
     }
@@ -148,15 +173,18 @@ final class AudioPreview: ObservableObject {
     }
 
     func pause() {
-        originalPlayer.pause()
-        masteredPlayer.pause()
+        if isPlaying { updatePosition() }
+        // Stopping rather than pausing: `play` reschedules from `position` anyway, and a paused
+        // node would keep the old master queued.
+        originalPlayer.stop()
+        for node in masteredPlayers { node.stop() }
         isPlaying = false
         stopTicking()
     }
 
     func stop() {
         originalPlayer.stop()
-        masteredPlayer.stop()
+        for node in masteredPlayers { node.stop() }
         if engine.isRunning { engine.stop() }
         isPlaying = false
         position = 0
@@ -176,9 +204,12 @@ final class AudioPreview: ObservableObject {
     // MARK: - Mix
 
     private func applyMix() {
-        let match = levelMatched ? Float(pow(10, matchOffsetDB / 20)) : 1
-        originalPlayer.volume = side == .original ? 1 : 0
-        masteredPlayer.volume = side == .mastered ? match : 0
+        let masterTrim = levelMatched ? Float(pow(10, -max(loudnessGainDB, 0) / 20)) : 1
+        let originalTrim = levelMatched ? Float(pow(10, min(loudnessGainDB, 0) / 20)) : 1
+        originalPlayer.volume = side == .original ? originalTrim : 0
+        for (index, node) in masteredPlayers.enumerated() {
+            node.volume = side == .mastered && index == activeMastered ? masterTrim : 0
+        }
     }
 
     // MARK: - Position
@@ -198,14 +229,18 @@ final class AudioPreview: ObservableObject {
     }
 
     private func tick() {
-        guard isPlaying,
-              let nodeTime = masteredPlayer.lastRenderTime,
-              let playerTime = masteredPlayer.playerTime(forNodeTime: nodeTime) else { return }
-        let elapsed = Double(playerTime.sampleTime) / playerTime.sampleRate
-        position = min(Double(startOffset) / sampleRate + elapsed, duration)
+        guard isPlaying else { return }
+        updatePosition()
         if position >= duration - 0.02 {
             pause()
             position = 0
         }
+    }
+
+    private func updatePosition() {
+        guard let nodeTime = originalPlayer.lastRenderTime,
+              let playerTime = originalPlayer.playerTime(forNodeTime: nodeTime) else { return }
+        let elapsed = Double(playerTime.sampleTime) / playerTime.sampleRate
+        position = min(max(Double(startOffset) / sampleRate + elapsed, 0), duration)
     }
 }

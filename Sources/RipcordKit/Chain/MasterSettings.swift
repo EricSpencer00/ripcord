@@ -29,6 +29,36 @@ public enum Intensity: String, Sendable, CaseIterable, Codable {
         }
     }
 
+    /// How hard the multiband compressor leans, as a multiple of the designed ratio's excess over
+    /// 1:1. Intensity is a taste control, so it has to reach the dynamics and not only the level.
+    public var compressionScale: Double {
+        switch self {
+        case .gentle: return 0.6
+        case .standard: return 1.0
+        case .loud: return 1.3
+        }
+    }
+
+    /// Moves every compressor threshold, in dB. Gentle starts working later.
+    public var thresholdOffsetDB: Double {
+        switch self {
+        case .gentle: return 2
+        case .standard: return 0
+        case .loud: return -1
+        }
+    }
+
+    /// The most peak reduction the limiter is asked for before a soft clipper takes the tallest
+    /// transients first, in dB. Nil means no clipper. One limiter doing 7 dB pumps; a clipper
+    /// shaving the few highest peaks and a limiter doing the rest does not.
+    public var clipperAllowanceDB: Double? {
+        switch self {
+        case .gentle: return nil
+        case .standard: return 4
+        case .loud: return 3
+        }
+    }
+
     public var label: String { rawValue.uppercased() }
 }
 
@@ -88,6 +118,8 @@ public struct MasterSettings: Sendable, Equatable {
     public var monoBelowHz: Double
     public var targetLUFS: Double
     public var ceilingDBTP: Double
+    /// Peak reduction the limiter is allowed before the soft clipper engages, in dB. Nil: no clipper.
+    public var clipperAllowanceDB: Double? = nil
     /// True when the input already measures like a finished master and only needs a light touch.
     public var alreadyMastered: Bool
 
@@ -121,6 +153,7 @@ public struct MasterSettings: Sendable, Equatable {
         public var dynamics: DynamicsKey
         public var targetLUFS: Double
         public var ceilingDBTP: Double
+        public var clipperAllowanceDB: Double?
     }
 
     public var dynamicsKey: DynamicsKey {
@@ -128,7 +161,8 @@ public struct MasterSettings: Sendable, Equatable {
     }
 
     public var levelKey: LevelKey {
-        LevelKey(dynamics: dynamicsKey, targetLUFS: targetLUFS, ceilingDBTP: ceilingDBTP)
+        LevelKey(dynamics: dynamicsKey, targetLUFS: targetLUFS, ceilingDBTP: ceilingDBTP,
+                 clipperAllowanceDB: clipperAllowanceDB)
     }
 
     /// Working level the signal is normalized to before compression, so that fixed thresholds mean

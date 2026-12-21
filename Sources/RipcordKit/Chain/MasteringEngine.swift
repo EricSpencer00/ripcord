@@ -4,7 +4,7 @@ import Foundation
 ///
 /// This is what makes the mixer live. A knob move does not mean re-mastering the file; it means
 /// re-running the passes downstream of the knob. Moving the loudness target re-runs the makeup
-/// search alone, which is a fraction of a second on a full-length track, because the compressed
+/// search alone, under a second on a full-length track, because the compressed
 /// signal and its true-peak envelope are exactly the same audio as they were a moment ago.
 ///
 /// Correctness rests on one rule: a cache is keyed by everything its pass reads. `ToneKey` and
@@ -337,7 +337,8 @@ public actor MasteringEngine {
         let result = Masterer.Result(before: context.before, after: after, settings: settings,
                                      channels: outcome.channels, makeupGainDB: outcome.makeupGainDB,
                                      limiterReductionDB: outcome.limiterReductionDB,
-                                     passes: outcome.passes, unchanged: false)
+                                     passes: outcome.passes, unchanged: false,
+                                     clipperReductionDB: outcome.clipperReductionDB)
         level = (settings.levelKey, result)
         return result
     }

@@ -60,8 +60,23 @@ public enum Analyzer {
                             resonances: [], correlation: 1, lowCorrelation: 1, dcOffset: 0, isSilent: true)
         }
 
-        let loudness = LoudnessMeter(sampleRate: sampleRate).measure(channels: channels)
-        let truePeak = TruePeakMeter().truePeakDBTP(channels)
+        let left = channels[0]
+        let right = channels.count > 1 ? channels[1] : channels[0]
+
+        // The measurements are independent of each other, so they run side by side.
+        nonisolated(unsafe) var loudness: LoudnessMeter.Measurement?
+        nonisolated(unsafe) var truePeak = -Double.infinity
+        nonisolated(unsafe) var spectrum: PowerSpectrum?
+        nonisolated(unsafe) var lowCorrelation = 1.0
+        DispatchQueue.concurrentPerform(iterations: 4) { job in
+            switch job {
+            case 0: loudness = LoudnessMeter(sampleRate: sampleRate).measure(channels: channels)
+            case 1: truePeak = TruePeakMeter().truePeakDBTP(channels)
+            case 2: spectrum = SpectrumAnalyzer.analyze(channels: channels, sampleRate: sampleRate)
+            default: lowCorrelation = lowBandCorrelation(left: left, right: right, sampleRate: sampleRate)
+            }
+        }
+        guard let loudness, let spectrum else { preconditionFailure("measurement did not run") }
 
         var samplePeak = 0.0
         var sumSquares = 0.0
@@ -77,13 +92,10 @@ public enum Analyzer {
         let total = Double(frameCount * channels.count)
         let rms = sqrt(sumSquares / total)
 
-        let spectrum = SpectrumAnalyzer.analyze(channels: channels, sampleRate: sampleRate)
         // Total energy per octave band, not per-Hz density. Pink noise is flat in these terms,
         // which is the convention every published "target curve" is stated in.
         let bands = Analysis.bandEdges.map { spectrum.energyDB(from: $0.low, to: min($0.high, sampleRate / 2 - 1)) }
 
-        let left = channels[0]
-        let right = channels.count > 1 ? channels[1] : channels[0]
         let correlation = StereoImage.correlation(left: left, right: right)
 
         return Analysis(
@@ -98,7 +110,7 @@ public enum Analyzer {
             bandsDB: bands,
             resonances: findResonances(spectrum: spectrum, sampleRate: sampleRate),
             correlation: correlation,
-            lowCorrelation: lowBandCorrelation(left: left, right: right, sampleRate: sampleRate),
+            lowCorrelation: lowCorrelation,
             dcOffset: sum / total,
             isSilent: loudness.isSilent)
     }

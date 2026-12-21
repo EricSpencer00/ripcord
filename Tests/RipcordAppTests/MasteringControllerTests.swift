@@ -369,4 +369,65 @@ struct MasteringControllerTests {
         #expect(failed, "ended in \(controller.phase) instead of reporting a failure")
         #expect(!controller.canSave)
     }
+
+    @Test("A failed save keeps the master on screen")
+    func failedSaveKeepsSession() async throws {
+        let url = try Self.makeTestFile()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let controller = MasteringController()
+        controller.load(url)
+        #expect(await Self.waitUntilDone(controller))
+
+        controller.save(to: URL(fileURLWithPath: "/nonexistent-\(UUID().uuidString)/out.wav"))
+        guard case .done = controller.phase else {
+            Issue.record("a failed save ended the session: \(controller.phase)")
+            return
+        }
+        #expect(controller.notice != nil)
+        #expect(controller.canSave)
+    }
+
+    @Test("Opening a file that is not audio keeps the master on screen")
+    func badDropKeepsSession() async throws {
+        let url = try Self.makeTestFile()
+        let directory = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MasteringController()
+        controller.load(url)
+        #expect(await Self.waitUntilDone(controller))
+
+        let text = directory.appendingPathComponent("notes.txt")
+        try "not audio".write(to: text, atomically: true, encoding: .utf8)
+        controller.load(text)
+        guard case .done = controller.phase else {
+            Issue.record("a bad file replaced the session: \(controller.phase)")
+            return
+        }
+        #expect(controller.notice != nil)
+    }
+
+    @Test("Undo brings back the knobs a preset click handed back")
+    func undoPresetClick() async throws {
+        let url = try Self.makeTestFile()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let controller = MasteringController()
+        controller.load(url)
+        #expect(await Self.waitUntilDone(controller))
+
+        controller.beginEdit()
+        controller.set(-12.5, for: .targetLUFS)
+        controller.set(0.4, for: .compression)
+        let adjusted = controller.mixer
+        controller.select(Intensity.loud)
+        #expect(!controller.mixer.isTouched)
+
+        controller.undo()
+        #expect(controller.mixer == adjusted)
+        controller.undo()
+        #expect(!controller.mixer.isTouched)
+        #expect(controller.mixer.intensity == adjusted.intensity)
+        controller.redo()
+        #expect(controller.mixer == adjusted)
+        await controller.settle()
+    }
 }
