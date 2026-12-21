@@ -32,8 +32,8 @@ measured on the rendered audio.
 The Apple target follows the *Apple Digital Masters* technology brief (April 2021): a 24-bit source
 kept at its native sample rate with no conversion, and at least 1 dB of headroom. It also encodes
 the master to 256 kbps AAC, decodes it back, and counts any samples that come back over full scale
-— the overs that a PCM meter cannot see. If the encode clips, the ceiling comes down and the level
-pass runs again.
+— the overs that a PCM meter cannot see. If the encode clips, the master is turned down by the
+overshoot and checked again.
 
 Two things it does not do. It does not set a loudness target, because Apple does not publish one.
 And it prints no badge: passing these checks is not the same as being admitted to Apple's

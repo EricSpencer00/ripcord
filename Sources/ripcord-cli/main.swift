@@ -32,7 +32,7 @@ func usage() -> Never {
       --analyze                            measure only, write nothing
 
     With --delivery, the master is encoded to AAC and decoded back to check for overs, and
-    the ceiling is lowered and the level pass re-run if it clips. Exits non-zero if any
+    the master is turned down by the overshoot if it clips. Exits non-zero if any
     check is not met, so a release script can gate on it.
     """
     print(text)

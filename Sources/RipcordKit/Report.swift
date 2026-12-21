@@ -108,9 +108,14 @@ public struct Report: Sendable {
             }
             moves.append(.init(label: "STEREO", detail: stereo))
 
+            if result.clipperReductionDB > 0.05 {
+                moves.append(.init(label: "CLIPPER",
+                                   detail: String(format: "%.1f dB off the highest peaks",
+                                                  result.clipperReductionDB)))
+            }
             moves.append(.init(label: "LIMITER",
                                detail: String(format: "%.1f dB peak reduction, ceiling %.1f dBTP",
-                                              -result.limiterReductionDB, settings.ceilingDBTP)))
+                                              abs(result.limiterReductionDB), settings.ceilingDBTP)))
             moves.append(.init(label: "MAKEUP",
                                detail: String(format: "%+.1f dB, converged in %d pass%@",
                                               result.makeupGainDB, result.passes,

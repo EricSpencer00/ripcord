@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Applies a `MasterSettings` to audio and lands the result on the loudness target.
@@ -20,6 +21,8 @@ public struct Masterer: Sendable {
         public var limiterReductionDB: Double
         public var passes: Int
         public var unchanged: Bool
+        /// How far the soft clipper brought the highest peak down, in dB. Zero when it was off.
+        public var clipperReductionDB: Double = 0
     }
 
     public enum Stage: String, Sendable {
@@ -82,7 +85,8 @@ public struct Masterer: Sendable {
 
         return Result(before: before, after: after, settings: settings, channels: level.channels,
                       makeupGainDB: level.makeupGainDB, limiterReductionDB: level.limiterReductionDB,
-                      passes: level.passes, unchanged: false)
+                      passes: level.passes, unchanged: false,
+                      clipperReductionDB: level.clipperReductionDB)
     }
 
     // MARK: - Tone
@@ -96,8 +100,22 @@ public struct Masterer: Sendable {
                                 settings: MasterSettings) -> [[Float]] {
         var work = input.map { $0 }
         applyGain(&work, dB: MasterSettings.workingLUFS - inputLUFS)
-        removeDCAndRumble(&work, settings: settings, sampleRate: sampleRate)
-        applyEQ(&work, bands: settings.allEQBands, sampleRate: sampleRate)
+        // The high-pass runs forwards and backwards: the same 24 dB/oct as two cascaded
+        // Butterworth sections, without the phase rotation that would push the bass peaks up.
+        let highpass = BiquadCoefficients.highpass(freq: settings.highpassHz, q: Crossover.butterworthQ,
+                                                   sampleRate: sampleRate)
+        let eq = settings.allEQBands.map { $0.coefficients(sampleRate: sampleRate) }
+        let levelled = work
+        work = parallelMap(levelled.count) { c in
+            var wide = [Double](repeating: 0, count: levelled[c].count)
+            vDSP.convertElements(of: levelled[c], to: &wide)
+            wide = Crossover.zeroPhase(wide, highpass)
+            var cascade = BiquadCascade(eq)
+            cascade.process(&wide)
+            var channel = [Float](repeating: 0, count: wide.count)
+            vDSP.convertElements(of: wide, to: &channel)
+            return channel
+        }
 
         if work.count > 1 {
             var left = work[0], right = work[1]
@@ -120,23 +138,24 @@ public struct Masterer: Sendable {
         var outLeft = [Float](repeating: 0, count: frameCount)
         var outRight = [Float](repeating: 0, count: frameCount)
 
-        for (index, band) in settings.compressorBands.enumerated() {
-            var left = Crossover.isolate(band: index, from: channels[0],
-                                         crossovers: settings.crossovers, sampleRate: sampleRate)
-            var right = isStereo
-                ? Crossover.isolate(band: index, from: channels[1],
-                                    crossovers: settings.crossovers, sampleRate: sampleRate)
-                : left
-
+        let bands = settings.compressorBands
+        let source = channels
+        let split = parallelMap(isStereo ? 2 : 1) {
+            Crossover.split(source[$0], crossovers: settings.crossovers, sampleRate: sampleRate)
+        }
+        let processed = parallelMap(bands.count) { index -> ([Float], [Float]) in
+            let band = bands[index]
+            var left = split[0][index]
+            var right = isStereo ? split[1][index] : left
             let compressor = Compressor(thresholdDB: band.thresholdDB, ratio: band.ratio,
                                         attackSeconds: band.attackSeconds,
                                         releaseSeconds: band.releaseSeconds, kneeDB: 8)
             compressor.process(left: &left, right: &right, sampleRate: sampleRate)
-
-            for i in 0..<frameCount {
-                outLeft[i] += left[i]
-                outRight[i] += right[i]
-            }
+            return (left, right)
+        }
+        for (left, right) in processed {
+            vDSP.add(outLeft, left, result: &outLeft)
+            vDSP.add(outRight, right, result: &outRight)
         }
 
         channels[0] = outLeft
@@ -150,10 +169,9 @@ public struct Masterer: Sendable {
     /// needing a fresh oversampling pass — which is otherwise the most expensive step in the chain.
     public static func truePeakEnvelope(_ preLimiter: [[Float]],
                                         oversampler: TruePeakMeter = TruePeakMeter()) -> [Float] {
-        let left = oversampler.peakEnvelope(preLimiter[0])
-        guard preLimiter.count > 1 else { return left }
-        let right = oversampler.peakEnvelope(preLimiter[1])
-        return (0..<left.count).map { max(left[$0], right[$0]) }
+        guard preLimiter.count > 1 else { return oversampler.peakEnvelope(preLimiter[0]) }
+        let envelopes = parallelMap(2) { oversampler.peakEnvelope(preLimiter[$0]) }
+        return vDSP.maximum(envelopes[0], envelopes[1])
     }
 
     // MARK: - Level
@@ -163,6 +181,7 @@ public struct Masterer: Sendable {
         public var makeupGainDB: Double
         public var limiterReductionDB: Double
         public var passes: Int
+        public var clipperReductionDB: Double = 0
     }
 
     /// Searches for the makeup gain that lands the limited signal on the loudness target.
@@ -179,24 +198,49 @@ public struct Masterer: Sendable {
         let compressed = meter.measure(channels: preLimiter).integratedLUFS
 
         var makeup = settings.targetLUFS - compressed
+        var applied = makeup
         var limiterReduction = 0.0
+        var clipperReduction = 0.0
         var passes = 0
         var best = preLimiter
         var previousMakeup: Double?
         var previousAchieved: Double?
 
+        // The limiter aims inside the ceiling by the working meter's worst under-read, so the
+        // ceiling holds on the certification meter too, with or without a delivery target.
+        let limiterCeiling = settings.ceilingDBTP + oversampler.uncertaintyDB
+
         for pass in 1...5 {
             passes = pass
             var candidate = preLimiter.map { $0 }
             applyGain(&candidate, dB: makeup)
-            let scale = Float(pow(10, makeup / 20))
-            let scaledEnvelope = baseEnvelope.map { $0 * scale }
+            applied = makeup
+
+            let envelope: [Float]
+            clipperReduction = 0
+            if let allowance = settings.clipperAllowanceDB {
+                let clipper = SoftClipper(ceilingDB: limiterCeiling + allowance)
+                let reductions = parallelMap(candidate.count) { c -> (Double, [Float]) in
+                    var channel = candidate[c]
+                    let reduction = clipper.process(&channel)
+                    return (reduction, channel)
+                }
+                candidate = reductions.map(\.1)
+                clipperReduction = reductions.map(\.0).max() ?? 0
+                // Clipping changes the waveform, so the scaled envelope no longer describes it.
+                envelope = clipperReduction > 0
+                    ? truePeakEnvelope(candidate, oversampler: oversampler)
+                    : baseEnvelope.map { $0 * Float(pow(10, makeup / 20)) }
+            } else {
+                let scale = Float(pow(10, makeup / 20))
+                envelope = baseEnvelope.map { $0 * scale }
+            }
 
             var left = candidate[0]
             var right = isStereo ? candidate[1] : candidate[0]
-            let limiter = Limiter(ceilingDBTP: settings.ceilingDBTP)
+            let limiter = Limiter(ceilingDBTP: limiterCeiling)
             let outcome = limiter.process(left: &left, right: &right, sampleRate: sampleRate,
-                                          envelope: scaledEnvelope, oversampler: oversampler)
+                                          envelope: envelope, oversampler: oversampler)
             limiterReduction = outcome.peakReductionDB
             candidate[0] = left
             if isStereo { candidate[1] = right }
@@ -220,8 +264,11 @@ public struct Masterer: Sendable {
             makeup += step.clamped(to: -6...6)
         }
 
-        return LevelOutcome(channels: best, makeupGainDB: makeup,
-                            limiterReductionDB: limiterReduction, passes: passes)
+        // The gain that produced the audio being returned, not the next guess the search would
+        // have tried.
+        return LevelOutcome(channels: best, makeupGainDB: applied,
+                            limiterReductionDB: limiterReduction, passes: passes,
+                            clipperReductionDB: clipperReduction)
     }
 
     // MARK: - Primitives
@@ -230,25 +277,7 @@ public struct Masterer: Sendable {
         guard dB.isFinite, abs(dB) > 1e-6 else { return }
         let gain = Float(pow(10, dB / 20))
         for c in channels.indices {
-            for i in channels[c].indices { channels[c][i] *= gain }
-        }
-    }
-
-    static func removeDCAndRumble(_ channels: inout [[Float]], settings: MasterSettings, sampleRate: Double) {
-        for c in channels.indices {
-            var cascade = BiquadCascade([
-                .highpass(freq: settings.highpassHz, q: Crossover.butterworthQ, sampleRate: sampleRate),
-                .highpass(freq: settings.highpassHz, q: Crossover.butterworthQ, sampleRate: sampleRate),
-            ])
-            cascade.process(&channels[c])
-        }
-    }
-
-    static func applyEQ(_ channels: inout [[Float]], bands: [MasterSettings.EQBand], sampleRate: Double) {
-        guard !bands.isEmpty else { return }
-        for c in channels.indices {
-            var cascade = BiquadCascade(bands.map { $0.coefficients(sampleRate: sampleRate) })
-            cascade.process(&channels[c])
+            channels[c] = vDSP.multiply(gain, channels[c])
         }
     }
 }
