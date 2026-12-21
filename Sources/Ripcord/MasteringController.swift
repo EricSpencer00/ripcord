@@ -57,6 +57,15 @@ final class MasteringController: ObservableObject {
     /// Where the last save landed, so the app can say so rather than leaving the user guessing.
     @Published private(set) var savedURL: URL?
 
+    /// A problem worth saying that does not end the session: a save that failed, a file that could
+    /// not be opened while a master is on screen. Cleared by the next action.
+    @Published private(set) var notice: String?
+
+    /// Mixer states to step back and forward through. A preset click hands every knob back to the
+    /// analysis, so without these one stray click throws away a session of adjustments.
+    @Published private(set) var undoStack: [Mixer] = []
+    @Published private(set) var redoStack: [Mixer] = []
+
     /// Set once a delivery target has been evaluated against the master on screen.
     @Published private(set) var conformance: Conformance?
 
@@ -92,6 +101,22 @@ final class MasteringController: ObservableObject {
 
     var sourceName: String { source?.sourceURL.lastPathComponent ?? "" }
 
+    /// A rendered master that has not been written anywhere since it last changed.
+    var hasUnsavedMaster: Bool { canSave && savedURL == nil }
+
+    /// Asks before throwing away a master that was never saved. True means go ahead.
+    func confirmDiscard() -> Bool {
+        guard hasUnsavedMaster else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Discard the master of \(sourceName)?"
+        alert.informativeText = "It has not been saved."
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func dismissNotice() { notice = nil }
+
     // MARK: - Input
 
     func open() {
@@ -100,15 +125,28 @@ final class MasteringController: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.audio, .mp3, .wav, .aiff, .mpeg4Audio]
         panel.prompt = "Master"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url, confirmDiscard() else { return }
         load(url)
+    }
+
+    /// File > New: back to the empty window, asking first if a master would be lost.
+    func requestReset() {
+        guard confirmDiscard() else { return }
+        reset()
     }
 
     func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
+        let extra = providers.count - 1
         _ = provider.loadObject(ofClass: URL.self) { [weak self] url, _ in
             guard let url else { return }
-            Task { @MainActor in self?.load(url) }
+            Task { @MainActor in
+                guard let self, self.confirmDiscard() else { return }
+                self.load(url)
+                if extra > 0, case .reading = self.phase {
+                    self.notice = "One track at a time: opened \(url.lastPathComponent), skipped \(extra) more."
+                }
+            }
         }
         return true
     }
@@ -117,7 +155,9 @@ final class MasteringController: ObservableObject {
 
     func load(_ url: URL) {
         guard AudioIO.canRead(url) else {
-            phase = .failed("\(url.lastPathComponent) is not an audio file Ripcord can read.")
+            let message = "\(url.lastPathComponent) is not an audio file Ripcord can read."
+            // A master on screen is not thrown away because the wrong file was dropped on it.
+            if case .done = phase { notice = message } else { phase = .failed(message) }
             return
         }
         cancelWork()
@@ -131,6 +171,9 @@ final class MasteringController: ObservableObject {
         conformance = nil
         renderedMixer = nil
         savedURL = nil
+        notice = nil
+        undoStack = []
+        redoStack = []
         regen = .settled
         // A new file gets the automatic chain. Carrying a previous track's knobs onto it would be
         // applying decisions that were made about different audio.
@@ -175,14 +218,52 @@ final class MasteringController: ObservableObject {
     /// restarting the settle timer.
     func set(_ value: Double?, for knob: Mixer.Knob) {
         guard acceptsEdits, mixer[knob] != value else { return }
+        // A drag records its starting point once, through `beginEdit`; a reset is one step itself.
+        if value == nil { remember() }
         mixer[knob] = value
         knobsMoved()
     }
 
     func reset(_ knob: Mixer.Knob) { set(nil, for: knob) }
 
+    /// Records the mixer as it stands, as the point an undo returns to. Called once at the start of
+    /// a drag rather than on every frame of it.
+    func beginEdit() {
+        guard acceptsEdits, engine != nil else { return }
+        remember()
+    }
+
+    private func remember() {
+        if undoStack.last != mixer { undoStack.append(mixer) }
+        if undoStack.count > 100 { undoStack.removeFirst() }
+        redoStack = []
+    }
+
+    var canUndo: Bool { !undoStack.isEmpty && acceptsEdits && engine != nil }
+    var canRedo: Bool { !redoStack.isEmpty && acceptsEdits && engine != nil }
+
+    func undo() {
+        guard canUndo, let previous = undoStack.popLast() else { return }
+        redoStack.append(mixer)
+        restore(previous)
+    }
+
+    func redo() {
+        guard canRedo, let next = redoStack.popLast() else { return }
+        undoStack.append(mixer)
+        restore(next)
+    }
+
+    private func restore(_ state: Mixer) {
+        let redesign = state.intensity != mixer.intensity || state.delivery != mixer.delivery
+        mixer = state
+        knobsMoved()
+        if redesign { Task { await refreshDesign() } }
+    }
+
     func resetAll() {
         guard acceptsEdits, mixer.isTouched else { return }
+        remember()
         mixer.resetAll()
         knobsMoved()
     }
@@ -191,6 +272,7 @@ final class MasteringController: ObservableObject {
     /// Leaving overrides in place would mean the preset visibly did not take effect.
     func select(_ intensity: Intensity) {
         guard acceptsEdits, mixer.intensity != intensity || mixer.isTouched else { return }
+        remember()
         mixer.intensity = intensity
         mixer.resetAll()
         knobsMoved()
@@ -201,6 +283,7 @@ final class MasteringController: ObservableObject {
     /// ceiling knob back to AUTO so the target's number is what takes effect.
     func select(_ delivery: Delivery) {
         guard acceptsEdits, mixer.delivery != delivery else { return }
+        remember()
         mixer.delivery = delivery
         mixer.ceilingDBTP = nil
         conformance = nil
@@ -211,6 +294,7 @@ final class MasteringController: ObservableObject {
     private func knobsMoved() {
         guard engine != nil else { return }
         savedURL = nil
+        notice = nil
         // Whatever the checks said was about a master that no longer exists.
         conformance = nil
         // The in-flight render is already answering a question nobody is asking any more. Cancelling
@@ -398,7 +482,7 @@ final class MasteringController: ObservableObject {
             // The rate written is the rate that arrived. There is deliberately no path here that
             // could resample: Apple asks for the highest native rate and converts at its own end.
             guard abs(result.after.sampleRate - source.sampleRate) < 1e-6 else {
-                phase = .failed("The master's sample rate no longer matches the source. Nothing was written.")
+                notice = "The master's sample rate no longer matches the source. Nothing was written."
                 return
             }
             try AudioIO.writeWAV(channels: result.channels, sampleRate: source.sampleRate,
@@ -408,12 +492,14 @@ final class MasteringController: ObservableObject {
             let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
             let size = (attributes?[.size] as? Int) ?? 0
             guard size > 44 else {
-                phase = .failed("The file was written but came back empty. Try a different location.")
+                notice = "The file was written but came back empty. Try a different location."
                 return
             }
             savedURL = url
+            notice = nil
         } catch {
-            phase = .failed(error.localizedDescription)
+            // The master is still on screen and can be saved somewhere else.
+            notice = "Not saved: \(url.deletingLastPathComponent().lastPathComponent) cannot be written to. Choose another folder."
         }
     }
 
@@ -440,6 +526,9 @@ final class MasteringController: ObservableObject {
         conformance = nil
         renderedMixer = nil
         savedURL = nil
+        notice = nil
+        undoStack = []
+        redoStack = []
         regen = .settled
         mixer = Mixer(intensity: mixer.intensity, delivery: mixer.delivery)
         phase = .idle

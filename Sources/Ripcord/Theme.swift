@@ -31,16 +31,16 @@ enum Theme {
     }
 
     /// Small caps section labels, tracked out.
-    static let label = Font.system(size: 9, weight: .semibold)
+    static let label = Font.system(size: 10.5, weight: .semibold)
 
     /// Figures always set monospaced so columns align.
     static func data(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }
 
-    static let body = Font.system(size: 12)
+    static let body = Font.system(size: 13)
 
-    static let labelTracking: CGFloat = 1.7
+    static let labelTracking: CGFloat = 1.4
 }
 
 /// A hairline column rule.
@@ -71,7 +71,7 @@ struct SectionLabel: View {
         Text(text.uppercased())
             .font(Theme.label)
             .tracking(Theme.labelTracking)
-            .foregroundStyle(color ?? Theme.ink(scheme).opacity(0.55))
+            .foregroundStyle(color ?? Theme.ink(scheme).opacity(0.7))
     }
 }
 

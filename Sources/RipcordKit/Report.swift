@@ -26,6 +26,8 @@ public struct Report: Sendable {
     public var bandsBefore: [Double]
     public var bandsAfter: [Double]
     public var bandLabels: [String] { Analysis.bandLabels }
+    /// The curve the tone stage aims at, normalised the same way as the measured bands.
+    public var bandsTarget: [Double] { ChainDesigner.normalize(ChainDesigner.targetCurveDB) }
     /// The format of the file this was made from, when it is known. Carried so the report is the
     /// evidence that the resolution survived, rather than an assertion that it did.
     public var sourceFormat: AudioIO.Format?
