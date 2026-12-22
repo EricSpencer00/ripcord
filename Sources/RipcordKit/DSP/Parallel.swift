@@ -9,7 +9,11 @@ func parallelMap<T>(_ count: Int, _ body: (Int) -> T) -> [T] {
     guard count > 1 else { return (0..<count).map(body) }
     let results = UnsafeMutableBufferPointer<T?>.allocate(capacity: count)
     results.initialize(repeating: nil)
-    defer { results.deallocate() }
+    // Deallocating alone frees the slots but not the buffers they own, which here are whole tracks.
+    defer {
+        results.deinitialize()
+        results.deallocate()
+    }
     nonisolated(unsafe) let slots = results
     withoutActuallyEscaping(body) { body in
         nonisolated(unsafe) let job = body
